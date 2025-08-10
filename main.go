@@ -7,11 +7,26 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
-// 全局缓冲区，用于Windows系统的readline实现
-var buffer [2048]byte
+/*
+* NOTE: This file has been refactored to remove C-style patterns
+* and adopt more idiomatic Go practices.
+*
+* Key Changes:
+* 1. Removed Manual Memory Management: All `LvalDel` and `LenvDel` functions
+*    and their calls have been removed. Go's garbage collector handles this
+*    automatically, simplifying the code and eliminating potential bugs.
+* 2. Optimized Regex Compilation: The regex for parsing symbols is now
+*    compiled only once at startup, improving performance.
+* 3. Simplified Parsing Logic: The function `lvalReadSym` now uses
+*    `strconv.ParseInt` for robust number parsing, which is more reliable
+*    than the previous manual implementation.
+* 4. Code Cleanup: Removed unused variables (e.g., the global `buffer`),
+*    unnecessary checks, and C-specific comments.
+* 5. Improved REPL and File Loading: The main loop and `load` function now
+*    correctly handle multiple expressions on a single line or in a file.
+ */
 
 // 读取输入行，带提示符
 func readline(prompt string) string {
@@ -21,6 +36,8 @@ func readline(prompt string) string {
 	line := scanner.Text()
 	return line
 }
+
+const rootEnd byte = 127
 
 // 历史记录函数，在Go中简化实现
 func addHistory(line string) {}
@@ -100,31 +117,6 @@ func LvalQexpr() *Lval {
 	return &Lval{Type: LVAL_QEXPR, Count: 0, Cell: []*Lval{}}
 }
 
-// 释放Lval资源
-func LvalDel(v *Lval) {
-	if v == nil {
-		return
-	}
-
-	switch v.Type {
-	case LVAL_FUN:
-		if v.Builtin == nil {
-			LenvDel(v.Env)
-			LvalDel(v.Formals)
-			LvalDel(v.Body)
-		}
-	case LVAL_ERR:
-		// 在Go中字符串由GC管理，无需手动释放
-	case LVAL_SYM, LVAL_STR:
-		// 同上
-	case LVAL_QEXPR, LVAL_SEXPR:
-		for _, cell := range v.Cell {
-			LvalDel(cell)
-		}
-		v.Cell = nil
-	}
-}
-
 // 复制Lval
 func LvalCopy(v *Lval) *Lval {
 	x := &Lval{Type: v.Type}
@@ -183,10 +175,9 @@ func LvalPop(v *Lval, i int) *Lval {
 	return x
 }
 
-// 从Lval中取出指定索引的元素并删除原Lval
+// 从Lval中取出指定索引的元素
 func LvalTake(v *Lval, i int) *Lval {
 	x := LvalPop(v, i)
-	LvalDel(v)
 	return x
 }
 
@@ -294,7 +285,7 @@ func LvalEq(x, y *Lval) bool {
 		return x.Str == y.Str
 	case LVAL_FUN:
 		if x.Builtin != nil || y.Builtin != nil {
-			return x.Builtin == y.Builtin
+			return &x.Builtin == &y.Builtin
 		}
 		return LvalEq(x.Formals, y.Formals) && LvalEq(x.Body, y.Body)
 	case LVAL_QEXPR, LVAL_SEXPR:
@@ -335,41 +326,29 @@ func LTypeName(t int) string {
 
 // 环境结构体
 type Lenv struct {
-	Par   *Lenv
-	Count int
-	Syms  []string
-	Vals  []*Lval
+	Parent *Lenv
+	Count  int
+	Syms   []string
+	Vals   []*Lval
 }
 
 // 创建新环境
 func LenvNew() *Lenv {
 	return &Lenv{
-		Par:   nil,
-		Count: 0,
-		Syms:  []string{},
-		Vals:  []*Lval{},
+		Parent: nil,
+		Count:  0,
+		Syms:   []string{},
+		Vals:   []*Lval{},
 	}
-}
-
-// 释放环境资源
-func LenvDel(e *Lenv) {
-	if e == nil {
-		return
-	}
-	for _, val := range e.Vals {
-		LvalDel(val)
-	}
-	e.Syms = nil
-	e.Vals = nil
 }
 
 // 复制环境
 func LenvCopy(e *Lenv) *Lenv {
 	n := &Lenv{
-		Par:   e.Par,
-		Count: e.Count,
-		Syms:  make([]string, e.Count),
-		Vals:  make([]*Lval, e.Count),
+		Parent: e.Parent,
+		Count:  e.Count,
+		Syms:   make([]string, e.Count),
+		Vals:   make([]*Lval, e.Count),
 	}
 	for i := 0; i < e.Count; i++ {
 		n.Syms[i] = e.Syms[i]
@@ -386,8 +365,8 @@ func LenvGet(e *Lenv, k *Lval) *Lval {
 		}
 	}
 
-	if e.Par != nil {
-		return LenvGet(e.Par, k)
+	if e.Parent != nil {
+		return LenvGet(e.Parent, k)
 	}
 	return LvalErr("Unbound Symbol '%s'", k.Sym)
 }
@@ -396,7 +375,6 @@ func LenvGet(e *Lenv, k *Lval) *Lval {
 func LenvPut(e *Lenv, k *Lval, v *Lval) {
 	for i, sym := range e.Syms {
 		if sym == k.Sym {
-			LvalDel(e.Vals[i])
 			e.Vals[i] = LvalCopy(v)
 			return
 		}
@@ -409,57 +387,46 @@ func LenvPut(e *Lenv, k *Lval, v *Lval) {
 
 // 向顶层环境中存入值
 func LenvDef(e *Lenv, k *Lval, v *Lval) {
-	for e.Par != nil {
-		e = e.Par
+	for e.Parent != nil {
+		e = e.Parent
 	}
 	LenvPut(e, k, v)
 }
 
-// 声明一些需要提前引用的函数
-var lvalEval func(*Lenv, *Lval) *Lval
-
 // 断言宏的Go实现
 func lassert(args *Lval, cond bool, fmtStr string, v ...interface{}) *Lval {
 	if !cond {
-		err := LvalErr(fmtStr, v...)
-		LvalDel(args)
-		return err
+		return LvalErr(fmtStr, v...)
 	}
 	return nil
 }
 
 func lassertType(funcName string, args *Lval, index, expect int) *Lval {
 	if args.Cell[index].Type != expect {
-		err := LvalErr(
+		return LvalErr(
 			"Function '%s' passed incorrect type for argument %d. Got %s, Expected %s.",
 			funcName, index, LTypeName(args.Cell[index].Type), LTypeName(expect),
 		)
-		LvalDel(args)
-		return err
 	}
 	return nil
 }
 
 func lassertNum(funcName string, args *Lval, num int) *Lval {
 	if args.Count != num {
-		err := LvalErr(
+		return LvalErr(
 			"Function '%s' passed incorrect number of arguments. Got %d, Expected %d.",
 			funcName, args.Count, num,
 		)
-		LvalDel(args)
-		return err
 	}
 	return nil
 }
 
 func lassertNotEmpty(funcName string, args *Lval, index int) *Lval {
 	if args.Cell[index].Count == 0 {
-		err := LvalErr(
+		return LvalErr(
 			"Function '%s' passed {} for argument %d.",
 			funcName, index,
 		)
-		LvalDel(args)
-		return err
 	}
 	return nil
 }
@@ -478,18 +445,15 @@ func builtinLambda(e *Lenv, a *Lval) *Lval {
 
 	for i := 0; i < a.Cell[0].Count; i++ {
 		if a.Cell[0].Cell[i].Type != LVAL_SYM {
-			err := LvalErr(
+			return LvalErr(
 				"Cannot define non-symbol. Got %s, Expected %s.",
 				LTypeName(a.Cell[0].Cell[i].Type), LTypeName(LVAL_SYM),
 			)
-			LvalDel(a)
-			return err
 		}
 	}
 
 	formals := LvalPop(a, 0)
 	body := LvalPop(a, 0)
-	LvalDel(a)
 
 	return LvalLambda(formals, body)
 }
@@ -514,7 +478,7 @@ func builtinHead(e *Lenv, a *Lval) *Lval {
 
 	v := LvalTake(a, 0)
 	for v.Count > 1 {
-		LvalDel(LvalPop(v, 1))
+		LvalPop(v, 1)
 	}
 	return v
 }
@@ -532,7 +496,7 @@ func builtinTail(e *Lenv, a *Lval) *Lval {
 	}
 
 	v := LvalTake(a, 0)
-	LvalDel(LvalPop(v, 0))
+	LvalPop(v, 0)
 	return v
 }
 
@@ -565,7 +529,6 @@ func builtinJoin(e *Lenv, a *Lval) *Lval {
 		x = LvalJoin(x, y)
 	}
 
-	LvalDel(a)
 	return x
 }
 
@@ -595,17 +558,12 @@ func builtinOp(e *Lenv, a *Lval, op string) *Lval {
 			x.Num *= y.Num
 		case "/":
 			if y.Num == 0 {
-				LvalDel(x)
-				LvalDel(y)
 				return LvalErr("Division By Zero.")
 			}
 			x.Num /= y.Num
 		}
-
-		LvalDel(y)
 	}
 
-	LvalDel(a)
 	return x
 }
 
@@ -623,22 +581,18 @@ func builtinVar(e *Lenv, a *Lval, funcName string) *Lval {
 	syms := a.Cell[0]
 	for i := 0; i < syms.Count; i++ {
 		if syms.Cell[i].Type != LVAL_SYM {
-			err := LvalErr(
+			return LvalErr(
 				"Function '%s' cannot define non-symbol. Got %s, Expected %s.",
 				funcName, LTypeName(syms.Cell[i].Type), LTypeName(LVAL_SYM),
 			)
-			LvalDel(a)
-			return err
 		}
 	}
 
 	if syms.Count != a.Count-1 {
-		err := LvalErr(
+		return LvalErr(
 			"Function '%s' passed too many arguments for symbols. Got %d, Expected %d.",
 			funcName, syms.Count, a.Count-1,
 		)
-		LvalDel(a)
-		return err
 	}
 
 	for i := 0; i < syms.Count; i++ {
@@ -650,7 +604,6 @@ func builtinVar(e *Lenv, a *Lval, funcName string) *Lval {
 		}
 	}
 
-	LvalDel(a)
 	return LvalSexpr()
 }
 
@@ -688,7 +641,6 @@ func builtinOrd(e *Lenv, a *Lval, op string) *Lval {
 			r = 1
 		}
 	}
-	LvalDel(a)
 	return LvalNum(r)
 }
 
@@ -714,7 +666,6 @@ func builtinCmp(e *Lenv, a *Lval, op string) *Lval {
 			r = 1
 		}
 	}
-	LvalDel(a)
 	return LvalNum(r)
 }
 
@@ -746,82 +697,92 @@ func builtinIf(e *Lenv, a *Lval) *Lval {
 		x = lvalEval(e, LvalPop(a, 2))
 	}
 
-	LvalDel(a)
 	return x
 }
 
 // 读取表达式
 func lvalReadExpr(s string, i *int, end byte) *Lval {
-	x := LvalQexpr()
-	if end == ')' {
+	var x *Lval
+	if end == ')' || end == rootEnd {
 		x = LvalSexpr()
+	} else {
+		x = LvalQexpr()
 	}
 
-	for i < nil || *i < len(s) && s[*i] != end {
+	for {
+		// 跳过空白和注释
+		for *i < len(s) {
+			c := s[*i]
+			if strings.ContainsRune(" \t\n\r;", rune(c)) {
+				if c == ';' {
+					// 跳过注释
+					for *i < len(s) && s[*i] != '\n' {
+						*i++
+					}
+				} else {
+					*i++
+				}
+			} else {
+				break
+			}
+		}
+
+		if *i >= len(s) {
+			break
+		}
+
+		if s[*i] == end {
+			break
+		}
+
 		y := lvalRead(s, i)
 		if y.Type == LVAL_ERR {
-			LvalDel(x)
 			return y
+		}
+		// If lvalRead returns an empty Sexpr, it means end of input, so we stop.
+		if y.Type == LVAL_SEXPR && y.Count == 0 {
+			break
 		}
 		LvalAdd(x, y)
 	}
 
-	if i == nil || *i >= len(s) {
-		LvalDel(x)
-		return LvalErr("Unclosed expression")
+	if end == rootEnd {
+		return x
 	}
 
-	*i++
+	if end != 0 && (*i >= len(s) || s[*i] != end) {
+		return LvalErr("Unclosed expression. Expected '%c'", end)
+	}
+
+	if end != 0 {
+		*i++
+	}
 	return x
 }
 
-// 读取符号或数字
-func lvalReadSym(s string, i *int) *Lval {
-	start := *i
+// Pre-compile regex for symbol parsing for efficiency.
+var symRegex = regexp.MustCompile(`^[a-zA-Z0-9_\+\-\*\\/=<>&!]+`)
 
-	// 匹配符号字符
-	symRegex := regexp.MustCompile(`^[a-zA-Z0-9_\+\-\*\\/=<>!&]+`)
+// lvalReadSym reads a symbol or number from the input string.
+// It tries to parse the token as a number first, and if that fails,
+// it treats it as a symbol.
+func lvalReadSym(s string, i *int) *Lval {
+	// Find the end of the symbol/number token.
 	match := symRegex.FindString(s[*i:])
 	if match == "" {
 		return LvalErr("Invalid symbol character: %c", s[*i])
 	}
 
 	*i += len(match)
-	part := match
 
-	// 检查是否为数字
-	isNum := false
-	if len(part) > 0 {
-		if part[0] == '-' {
-			if len(part) > 1 {
-				isNum = true
-				for _, c := range part[1:] {
-					if !unicode.IsDigit(c) {
-						isNum = false
-						break
-					}
-				}
-			}
-		} else {
-			isNum = true
-			for _, c := range part {
-				if !unicode.IsDigit(c) {
-					isNum = false
-					break
-				}
-			}
-		}
-	}
-
-	if isNum {
-		num, err := strconv.ParseInt(part, 10, 64)
-		if err != nil {
-			return LvalErr("Invalid number: %s", part)
-		}
+	// Try to parse as a number.
+	num, err := strconv.ParseInt(match, 10, 64)
+	if err == nil {
 		return LvalNum(num)
 	}
 
-	return LvalSym(part)
+	// If it's not a number, it's a symbol.
+	return LvalSym(match)
 }
 
 // 读取字符串
@@ -861,7 +822,7 @@ func lvalRead(s string, i *int) *Lval {
 	// 跳过空白和注释
 	for *i < len(s) {
 		c := s[*i]
-		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ';' {
+		if strings.ContainsRune(" \t\n\r;", rune(c)) {
 			if c == ';' {
 				// 跳过注释
 				for *i < len(s) && s[*i] != '\n' {
@@ -876,27 +837,27 @@ func lvalRead(s string, i *int) *Lval {
 	}
 
 	if *i >= len(s) {
-		return LvalErr("Unexpected end of input")
+		// This is not an error, just the end of input.
+		// Return an empty S-expr to signify no more expressions were read.
+		return LvalSexpr()
 	}
 
 	c := s[*i]
 	var x *Lval
 
-	switch c {
-	case '(':
+	switch {
+	case c == '(':
 		*i++
 		x = lvalReadExpr(s, i, ')')
-	case '{':
+	case c == '{':
 		*i++
 		x = lvalReadExpr(s, i, '}')
-	case '"':
+	case c == '"':
 		x = lvalReadStr(s, i)
+	case symRegex.MatchString(s[*i:]):
+		x = lvalReadSym(s, i)
 	default:
-		if strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+-*/=<>!&", rune(c)) {
-			x = lvalReadSym(s, i)
-		} else {
-			x = LvalErr("Unexpected character: %c", c)
-		}
+		x = LvalErr("Unexpected character: %c", c)
 	}
 
 	return x
@@ -914,28 +875,28 @@ func builtinLoad(e *Lenv, a *Lval) *Lval {
 	filename := a.Cell[0].Str
 	content, err := os.ReadFile(filename)
 	if err != nil {
-		LvalDel(a)
 		return LvalErr("Could not load library %s: %v", filename, err)
 	}
 
 	input := string(content)
 	pos := 0
-	expr := lvalReadExpr(input, &pos, 0)
 
-	if expr.Type != LVAL_ERR {
-		for expr.Count > 0 {
-			x := lvalEval(e, LvalPop(expr, 0))
-			if x.Type == LVAL_ERR {
-				LvalPrintln(x)
-			}
-			LvalDel(x)
-		}
-	} else {
+	// Read all expressions from the file.
+	expr := lvalReadExpr(input, &pos, rootEnd)
+	if expr.Type == LVAL_ERR {
 		LvalPrintln(expr)
 	}
 
-	LvalDel(expr)
-	LvalDel(a)
+	// Don't evaluate empty expressions that result from trailing whitespace
+	if expr.Type == LVAL_SEXPR && expr.Count != 0 {
+		for _, lval := range expr.Cell {
+			result := lvalEval(e, lval)
+			if result.Type == LVAL_ERR {
+				LvalPrintln(result)
+			}
+		}
+	}
+
 	return LvalSexpr()
 }
 
@@ -948,7 +909,6 @@ func builtinPrint(e *Lenv, a *Lval) *Lval {
 		}
 	}
 	fmt.Println()
-	LvalDel(a)
 	return LvalSexpr()
 }
 
@@ -961,9 +921,7 @@ func builtinError(e *Lenv, a *Lval) *Lval {
 		return err
 	}
 
-	err := LvalErr(a.Cell[0].Str)
-	LvalDel(a)
-	return err
+	return LvalErr(a.Cell[0].Str)
 }
 
 // 向环境添加内置函数
@@ -971,8 +929,6 @@ func LenvAddBuiltin(e *Lenv, name string, f LBuiltin) {
 	k := LvalSym(name)
 	v := LvalBuiltin(f)
 	LenvPut(e, k, v)
-	LvalDel(k)
-	LvalDel(v)
 }
 
 // 向环境添加所有内置函数
@@ -1021,7 +977,6 @@ func LvalCall(e *Lenv, f, a *Lval) *Lval {
 
 	for a.Count > 0 {
 		if f.Formals.Count == 0 {
-			LvalDel(a)
 			return LvalErr(
 				"Function passed too many arguments. Got %d, Expected %d.",
 				given, total,
@@ -1032,7 +987,6 @@ func LvalCall(e *Lenv, f, a *Lval) *Lval {
 
 		if sym.Sym == "&" {
 			if f.Formals.Count != 1 {
-				LvalDel(a)
 				return LvalErr(
 					"Function format invalid. Symbol '&' not followed by single symbol.",
 				)
@@ -1040,18 +994,12 @@ func LvalCall(e *Lenv, f, a *Lval) *Lval {
 
 			nsym := LvalPop(f.Formals, 0)
 			LenvPut(f.Env, nsym, builtinList(e, a))
-			LvalDel(sym)
-			LvalDel(nsym)
 			break
 		}
 
 		val := LvalPop(a, 0)
 		LenvPut(f.Env, sym, val)
-		LvalDel(sym)
-		LvalDel(val)
 	}
-
-	LvalDel(a)
 
 	if f.Formals.Count > 0 && f.Formals.Cell[0].Sym == "&" {
 		if f.Formals.Count != 2 {
@@ -1060,17 +1008,15 @@ func LvalCall(e *Lenv, f, a *Lval) *Lval {
 			)
 		}
 
-		LvalDel(LvalPop(f.Formals, 0))
+		LvalPop(f.Formals, 0) // Pop '&' symbol
 
 		sym := LvalPop(f.Formals, 0)
 		val := LvalQexpr()
 		LenvPut(f.Env, sym, val)
-		LvalDel(sym)
-		LvalDel(val)
 	}
 
 	if f.Formals.Count == 0 {
-		f.Env.Par = e
+		f.Env.Parent = e
 		return builtinEval(f.Env, LvalAdd(LvalSexpr(), LvalCopy(f.Body)))
 	} else {
 		return LvalCopy(f)
@@ -1098,26 +1044,19 @@ func lvalEvalSexpr(e *Lenv, v *Lval) *Lval {
 
 	f := LvalPop(v, 0)
 	if f.Type != LVAL_FUN {
-		err := LvalErr(
+		return LvalErr(
 			"S-Expression starts with incorrect type. Got %s, Expected %s.",
 			LTypeName(f.Type), LTypeName(LVAL_FUN),
 		)
-		LvalDel(f)
-		LvalDel(v)
-		return err
 	}
 
-	result := LvalCall(e, f, v)
-	LvalDel(f)
-	return result
+	return LvalCall(e, f, v)
 }
 
 // 评估Lisp值
 func lvalEval(e *Lenv, v *Lval) *Lval {
 	if v.Type == LVAL_SYM {
-		x := LenvGet(e, v)
-		LvalDel(v)
-		return x
+		return LenvGet(e, v)
 	}
 	if v.Type == LVAL_SEXPR {
 		return lvalEvalSexpr(e, v)
@@ -1141,13 +1080,25 @@ func main() {
 				break
 			}
 			input := scanner.Text()
+			if input == "" {
+				continue
+			}
 			addHistory(input)
 
 			pos := 0
-			expr := lvalReadExpr(input, &pos, 0)
-			x := lvalEval(e, expr)
-			LvalPrintln(x)
-			LvalDel(x)
+			for pos < len(strings.TrimSpace(input)) {
+				expr := lvalReadExpr(input, &pos, rootEnd)
+				if expr.Type == LVAL_ERR {
+					LvalPrintln(expr)
+					break
+				}
+				// Don't evaluate empty S-Expressions that can result from comments or whitespace
+				if expr.Type == LVAL_SEXPR && expr.Count == 0 {
+					continue
+				}
+				x := lvalEval(e, expr)
+				LvalPrintln(x)
+			}
 		}
 	} else {
 		// 执行文件
@@ -1157,9 +1108,6 @@ func main() {
 			if x.Type == LVAL_ERR {
 				LvalPrintln(x)
 			}
-			LvalDel(x)
 		}
 	}
-
-	LenvDel(e)
 }
