@@ -684,8 +684,19 @@ func builtinIf(e *LispEnv, a *LispValue) *LispValue {
 	return x
 }
 
+// Parser struct
+type Parser struct {
+	input string
+	pos   int
+}
+
+// NewParser creates a new parser
+func NewParser(input string) *Parser {
+	return &Parser{input: input, pos: 0}
+}
+
 // 读取表达式
-func readExpr(s string, i *int, end byte) *LispValue {
+func (p *Parser) readExpr(end byte) *LispValue {
 	var x *LispValue
 	if end == ')' || end == rootEnd {
 		x = NewLispSExpr()
@@ -695,31 +706,31 @@ func readExpr(s string, i *int, end byte) *LispValue {
 
 	for {
 		// 跳过空白和注释
-		for *i < len(s) {
-			c := s[*i]
+		for p.hasMore() {
+			c := p.ch()
 			if strings.ContainsRune(" \t\n\r;", rune(c)) {
 				if c == ';' {
 					// 跳过注释
-					for *i < len(s) && s[*i] != '\n' {
-						*i++
+					for p.hasMore() && p.ch() != '\n' {
+						p.incr()
 					}
 				} else {
-					*i++
+					p.incr()
 				}
 			} else {
 				break
 			}
 		}
 
-		if *i >= len(s) {
+		if p.isOutOfBound() {
 			break
 		}
 
-		if s[*i] == end {
+		if p.ch() == end {
 			break
 		}
 
-		y := read(s, i)
+		y := p.read()
 		if y.Type == LispValErr {
 			return y
 		}
@@ -734,14 +745,26 @@ func readExpr(s string, i *int, end byte) *LispValue {
 		return x
 	}
 
-	if end != 0 && (*i >= len(s) || s[*i] != end) {
+	if end != 0 && (p.isOutOfBound() || p.ch() != end) {
 		return NewLispErr("Unclosed expression. Expected '%c'", end)
 	}
 
 	if end != 0 {
-		*i++
+		p.incr()
 	}
 	return x
+}
+
+func (p *Parser) hasMore() bool {
+	return p.pos < len(p.input)
+}
+
+func (p *Parser) isOutOfBound() bool {
+	return p.pos >= len(p.input)
+}
+
+func (p *Parser) ch() uint8 {
+	return p.input[p.pos]
 }
 
 // Pre-compile regex for symbol parsing for efficiency.
@@ -750,14 +773,14 @@ var symRegex = regexp.MustCompile(`^[a-zA-Z0-9_\+\-\*\\/=<>&!]+`)
 // readSymbol reads a symbol or number from the input string.
 // It tries to parse the token as a number first, and if that fails,
 // it treats it as a symbol.
-func readSymbol(s string, i *int) *LispValue {
+func (p *Parser) readSymbol() *LispValue {
 	// Find the end of the symbol/number token.
-	match := symRegex.FindString(s[*i:])
+	match := symRegex.FindString(p.input[p.pos:])
 	if match == "" {
-		return NewLispErr("Invalid symbol character: %c", s[*i])
+		return NewLispErr("Invalid symbol character: %c", p.ch())
 	}
 
-	*i += len(match)
+	p.pos += len(match)
 
 	// Try to parse as a number.
 	num, err := strconv.ParseInt(match, 10, 64)
@@ -770,18 +793,18 @@ func readSymbol(s string, i *int) *LispValue {
 }
 
 // 读取字符串
-func readString(s string, i *int) *LispValue {
+func (p *Parser) readString() *LispValue {
 	var sb strings.Builder
-	*i++ // 跳过开头的引号
+	p.incr() // 跳过开头的引号
 
-	for *i < len(s) && s[*i] != '"' {
-		c := s[*i]
+	for p.hasMore() && p.ch() != '"' {
+		c := p.ch()
 		if c == '\\' {
-			*i++
-			if *i >= len(s) {
+			p.incr()
+			if p.isOutOfBound() {
 				return NewLispErr("Unterminated escape sequence")
 			}
-			escChar := rune(s[*i])
+			escChar := rune(p.ch())
 			if unesc, ok := charUnescapable[escChar]; ok {
 				sb.WriteRune(unesc)
 			} else {
@@ -790,56 +813,60 @@ func readString(s string, i *int) *LispValue {
 		} else {
 			sb.WriteByte(c)
 		}
-		*i++
+		p.incr()
 	}
 
-	if *i >= len(s) {
+	if p.isOutOfBound() {
 		return NewLispErr("Unterminated string")
 	}
 
-	*i++ // 跳过结尾的引号
+	p.incr() // 跳过结尾的引号
 	return NewLispString(sb.String())
 }
 
+func (p *Parser) incr() {
+	p.pos++
+}
+
 // 读取Lisp值
-func read(s string, i *int) *LispValue {
+func (p *Parser) read() *LispValue {
 	// 跳过空白和注释
-	for *i < len(s) {
-		c := s[*i]
+	for p.hasMore() {
+		c := p.ch()
 		if strings.ContainsRune(" \t\n\r;", rune(c)) {
 			if c == ';' {
 				// 跳过注释
-				for *i < len(s) && s[*i] != '\n' {
-					*i++
+				for p.hasMore() && p.ch() != '\n' {
+					p.incr()
 				}
 			} else {
-				*i++
+				p.incr()
 			}
 		} else {
 			break
 		}
 	}
 
-	if *i >= len(s) {
+	if p.isOutOfBound() {
 		// This is not an error, just the end of input.
 		// Return an empty S-expr to signify no more expressions were read.
 		return NewLispSExpr()
 	}
 
-	c := s[*i]
+	c := p.ch()
 	var x *LispValue
 
 	switch {
 	case c == '(':
-		*i++
-		x = readExpr(s, i, ')')
+		p.incr()
+		x = p.readExpr(')')
 	case c == '{':
-		*i++
-		x = readExpr(s, i, '}')
+		p.incr()
+		x = p.readExpr('}')
 	case c == '"':
-		x = readString(s, i)
-	case symRegex.MatchString(s[*i:]):
-		x = readSymbol(s, i)
+		x = p.readString()
+	case symRegex.MatchString(p.input[p.pos:]):
+		x = p.readSymbol()
 	default:
 		x = NewLispErr("Unexpected character: %c", c)
 	}
@@ -863,18 +890,18 @@ func builtinLoad(e *LispEnv, a *LispValue) *LispValue {
 	}
 
 	input := string(content)
-	pos := 0
+	parser := NewParser(input)
 
 	// Read all expressions from the file.
-	expr := readExpr(input, &pos, rootEnd)
+	expr := parser.readExpr(rootEnd)
 	if expr.Type == LispValErr {
 		expr.println()
 	}
 
 	// Don't evaluate empty expressions that result from trailing whitespace
 	if expr.Type == LispValSExpr && expr.Count != 0 {
-		for _, lval := range expr.Cell {
-			result := lval.eval(e)
+		for _, lispValue := range expr.Cell {
+			result := lispValue.eval(e)
 			if result.Type == LispValErr {
 				result.println()
 			}
@@ -1070,9 +1097,9 @@ func main() {
 			}
 			addHistory(input)
 
-			pos := 0
-			for pos < len(strings.TrimSpace(input)) {
-				expr := readExpr(input, &pos, rootEnd)
+			parser := NewParser(input)
+			for parser.pos < len(strings.TrimSpace(input)) {
+				expr := parser.readExpr(rootEnd)
 				if expr.Type == LispValErr {
 					expr.println()
 					break
