@@ -172,6 +172,36 @@ func (v *LispValue) take(i int) *LispValue {
 	return x
 }
 
+func (v *LispValue) assertType(funcName string, index, expect int) *LispValue {
+	if v.Cell[index].Type != expect {
+		return NewLispErr(
+			"Function '%s' passed incorrect type for argument %d. Got %s, Expected %s.",
+			funcName, index, TypeName(v.Cell[index].Type), TypeName(expect),
+		)
+	}
+	return nil
+}
+
+func (v *LispValue) assertNum(funcName string, num int) *LispValue {
+	if v.Count != num {
+		return NewLispErr(
+			"Function '%s' passed incorrect number of arguments. Got %d, Expected %d.",
+			funcName, v.Count, num,
+		)
+	}
+	return nil
+}
+
+func (v *LispValue) assertNotEmpty(funcName string, index int) *LispValue {
+	if v.Cell[index].Count == 0 {
+		return NewLispErr(
+			"Function '%s' passed {} for argument %d.",
+			funcName, index,
+		)
+	}
+	return nil
+}
+
 // 可转义字符映射
 var charUnescapable = map[rune]rune{
 	'a':  '\a',
@@ -385,45 +415,15 @@ func (e *LispEnv) def(k *LispValue, v *LispValue) {
 	env.put(k, v)
 }
 
-func lispAssertType(funcName string, args *LispValue, index, expect int) *LispValue {
-	if args.Cell[index].Type != expect {
-		return NewLispErr(
-			"Function '%s' passed incorrect type for argument %d. Got %s, Expected %s.",
-			funcName, index, TypeName(args.Cell[index].Type), TypeName(expect),
-		)
-	}
-	return nil
-}
-
-func lispAssertNum(funcName string, args *LispValue, num int) *LispValue {
-	if args.Count != num {
-		return NewLispErr(
-			"Function '%s' passed incorrect number of arguments. Got %d, Expected %d.",
-			funcName, args.Count, num,
-		)
-	}
-	return nil
-}
-
-func lipsAssertNotEmpty(funcName string, args *LispValue, index int) *LispValue {
-	if args.Cell[index].Count == 0 {
-		return NewLispErr(
-			"Function '%s' passed {} for argument %d.",
-			funcName, index,
-		)
-	}
-	return nil
-}
-
 // 内置函数：lambda
 func builtinLambda(e *LispEnv, a *LispValue) *LispValue {
-	if err := lispAssertNum("\\", a, 2); err != nil {
+	if err := a.assertNum("\\", 2); err != nil {
 		return err
 	}
-	if err := lispAssertType("\\", a, 0, LispValQExpr); err != nil {
+	if err := a.assertType("\\", 0, LispValQExpr); err != nil {
 		return err
 	}
-	if err := lispAssertType("\\", a, 1, LispValQExpr); err != nil {
+	if err := a.assertType("\\", 1, LispValQExpr); err != nil {
 		return err
 	}
 
@@ -450,13 +450,13 @@ func builtinList(e *LispEnv, a *LispValue) *LispValue {
 
 // 内置函数：head
 func builtinHead(e *LispEnv, a *LispValue) *LispValue {
-	if err := lispAssertNum("head", a, 1); err != nil {
+	if err := a.assertNum("head", 1); err != nil {
 		return err
 	}
-	if err := lispAssertType("head", a, 0, LispValQExpr); err != nil {
+	if err := a.assertType("head", 0, LispValQExpr); err != nil {
 		return err
 	}
-	if err := lipsAssertNotEmpty("head", a, 0); err != nil {
+	if err := a.assertNotEmpty("head", 0); err != nil {
 		return err
 	}
 
@@ -469,13 +469,13 @@ func builtinHead(e *LispEnv, a *LispValue) *LispValue {
 
 // 内置函数：tail
 func builtinTail(e *LispEnv, a *LispValue) *LispValue {
-	if err := lispAssertNum("tail", a, 1); err != nil {
+	if err := a.assertNum("tail", 1); err != nil {
 		return err
 	}
-	if err := lispAssertType("tail", a, 0, LispValQExpr); err != nil {
+	if err := a.assertType("tail", 0, LispValQExpr); err != nil {
 		return err
 	}
-	if err := lipsAssertNotEmpty("tail", a, 0); err != nil {
+	if err := a.assertNotEmpty("tail", 0); err != nil {
 		return err
 	}
 
@@ -486,10 +486,10 @@ func builtinTail(e *LispEnv, a *LispValue) *LispValue {
 
 // 内置函数：eval
 func builtinEval(e *LispEnv, a *LispValue) *LispValue {
-	if err := lispAssertNum("eval", a, 1); err != nil {
+	if err := a.assertNum("eval", 1); err != nil {
 		return err
 	}
-	if err := lispAssertType("eval", a, 0, LispValQExpr); err != nil {
+	if err := a.assertType("eval", 0, LispValQExpr); err != nil {
 		return err
 	}
 
@@ -501,7 +501,7 @@ func builtinEval(e *LispEnv, a *LispValue) *LispValue {
 // 内置函数：join
 func builtinJoin(e *LispEnv, a *LispValue) *LispValue {
 	for i := 0; i < a.Count; i++ {
-		if err := lispAssertType("join", a, i, LispValQExpr); err != nil {
+		if err := a.assertType("join", i, LispValQExpr); err != nil {
 			return err
 		}
 	}
@@ -519,7 +519,7 @@ func builtinJoin(e *LispEnv, a *LispValue) *LispValue {
 // 内置函数：算术操作
 func builtinOp(e *LispEnv, a *LispValue, op string) *LispValue {
 	for i := 0; i < a.Count; i++ {
-		if err := lispAssertType(op, a, i, LispValNum); err != nil {
+		if err := a.assertType(op, i, LispValNum); err != nil {
 			return err
 		}
 	}
@@ -558,7 +558,7 @@ func builtinDiv(e *LispEnv, a *LispValue) *LispValue { return builtinOp(e, a, "/
 
 // 内置函数：变量操作
 func builtinVar(e *LispEnv, a *LispValue, funcName string) *LispValue {
-	if err := lispAssertType(funcName, a, 0, LispValQExpr); err != nil {
+	if err := a.assertType(funcName, 0, LispValQExpr); err != nil {
 		return err
 	}
 
@@ -596,13 +596,13 @@ func builtinPut(e *LispEnv, a *LispValue) *LispValue { return builtinVar(e, a, "
 
 // 内置函数：比较操作
 func builtinOrd(e *LispEnv, a *LispValue, op string) *LispValue {
-	if err := lispAssertNum(op, a, 2); err != nil {
+	if err := a.assertNum(op, 2); err != nil {
 		return err
 	}
-	if err := lispAssertType(op, a, 0, LispValNum); err != nil {
+	if err := a.assertType(op, 0, LispValNum); err != nil {
 		return err
 	}
-	if err := lispAssertType(op, a, 1, LispValNum); err != nil {
+	if err := a.assertType(op, 1, LispValNum); err != nil {
 		return err
 	}
 
@@ -635,7 +635,7 @@ func builtinLe(e *LispEnv, a *LispValue) *LispValue { return builtinOrd(e, a, "<
 
 // 内置函数：相等比较
 func builtinCmp(e *LispEnv, a *LispValue, op string) *LispValue {
-	if err := lispAssertNum(op, a, 2); err != nil {
+	if err := a.assertNum(op, 2); err != nil {
 		return err
 	}
 
@@ -658,16 +658,16 @@ func builtinNe(e *LispEnv, a *LispValue) *LispValue { return builtinCmp(e, a, "!
 
 // 内置函数：if
 func builtinIf(e *LispEnv, a *LispValue) *LispValue {
-	if err := lispAssertNum("if", a, 3); err != nil {
+	if err := a.assertNum("if", 3); err != nil {
 		return err
 	}
-	if err := lispAssertType("if", a, 0, LispValNum); err != nil {
+	if err := a.assertType("if", 0, LispValNum); err != nil {
 		return err
 	}
-	if err := lispAssertType("if", a, 1, LispValQExpr); err != nil {
+	if err := a.assertType("if", 1, LispValQExpr); err != nil {
 		return err
 	}
-	if err := lispAssertType("if", a, 2, LispValQExpr); err != nil {
+	if err := a.assertType("if", 2, LispValQExpr); err != nil {
 		return err
 	}
 
@@ -876,10 +876,10 @@ func (p *Parser) read() *LispValue {
 
 // 内置函数：load
 func builtinLoad(e *LispEnv, a *LispValue) *LispValue {
-	if err := lispAssertNum("load", a, 1); err != nil {
+	if err := a.assertNum("load", 1); err != nil {
 		return err
 	}
-	if err := lispAssertType("load", a, 0, LispValStr); err != nil {
+	if err := a.assertType("load", 0, LispValStr); err != nil {
 		return err
 	}
 
@@ -925,10 +925,10 @@ func builtinPrint(e *LispEnv, a *LispValue) *LispValue {
 
 // 内置函数：error
 func builtinError(e *LispEnv, a *LispValue) *LispValue {
-	if err := lispAssertNum("error", a, 1); err != nil {
+	if err := a.assertNum("error", 1); err != nil {
 		return err
 	}
-	if err := lispAssertType("error", a, 0, LispValStr); err != nil {
+	if err := a.assertType("error", 0, LispValStr); err != nil {
 		return err
 	}
 
